@@ -1,0 +1,169 @@
+{
+  "enabled": {
+    "description": "启用插件",
+    "type": "bool",
+    "hint": "小贝的智能语音优化（MiniMax专用）总开关。使用本插件时请关闭 AstrBot 原生语音开关以免重复合成。",
+    "default": true
+  },
+  "model_settings": {
+    "description": "模型与服务商设置",
+    "type": "object",
+    "hint": "配置 MiniMax 中转语音服务与文本决策/优化小模型",
+    "items": {
+      "tts_provider_id": {
+        "description": "MiniMax 中转 TTS 模型",
+        "type": "string",
+        "hint": "选择指向 minimaxTTS-openai-adapter 的 OpenAI TTS 服务；留空则使用当前会话默认 TTS。",
+        "default": "",
+        "_special": "select_provider_tts"
+      },
+      "llm_provider_id": {
+        "description": "语音决策与优化小模型",
+        "type": "string",
+        "hint": "用于判断内容是否适合朗读、口语化清理并标注情绪/语气词/停顿的轻量 LLM；留空则使用当前会话对话模型。",
+        "default": "",
+        "_special": "select_provider"
+      },
+      "minimax_model_hint": {
+        "description": "MiniMax 模型版本提示",
+        "type": "string",
+        "hint": "auto 会自动根据 TTS Provider 配置的模型名判断是否包含 2.8 以开放原生语气词。",
+        "options": [
+          "auto",
+          "speech-2.8-hd",
+          "speech-2.8-turbo",
+          "speech-2.6-hd",
+          "speech-02-hd"
+        ],
+        "default": "auto"
+      }
+    }
+  },
+  "trigger_settings": {
+    "description": "触发策略与分组概率",
+    "type": "object",
+    "hint": "支持按 AstrBot 配置分组设置概率，并支持 AI 主动打标/工具触发",
+    "items": {
+      "default_probability": {
+        "description": "默认触发概率",
+        "type": "float",
+        "hint": "未在下方分组列表中单独配置时使用的默认语音触发概率（0~1）。",
+        "slider": {
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05
+        },
+        "default": 0.3
+      },
+      "profile_probabilities": {
+        "description": "各配置分组触发概率",
+        "type": "list",
+        "hint": "格式：分组名|概率（如：VIP|0.8）。插件启动时会自动同步 AstrBot 现有配置分组，展开即可查看和调整当前概率。",
+        "collapsed": true,
+        "default": [
+          "default|0.3"
+        ],
+        "items": {
+          "type": "string"
+        }
+      },
+      "enable_voice_tag": {
+        "description": "启用 [voice] 占位符触发",
+        "type": "bool",
+        "hint": "检测到 AI 回复中包含占位符时剥离标记并强制进入语音判断（与工具调用幂等去重）。",
+        "default": true
+      },
+      "voice_tag": {
+        "description": "主动语音占位符",
+        "type": "string",
+        "hint": "AI 主动请求发语音时输出的标记文本。",
+        "default": "[voice]"
+      },
+      "inject_voice_prompt": {
+        "description": "自动注入主动语音提示词",
+        "type": "bool",
+        "hint": "是否在每次 LLM 请求时自动注入主动发语音的触发说明。",
+        "default": true
+      },
+      "voice_prompt_text": {
+        "description": "主动语音注入提示词",
+        "type": "text",
+        "hint": "会在每次对话请求末尾追加到系统提示词中。",
+        "default": "【语音发送提示】当你想用语音回复用户（如撒娇、安慰、讲悄悄话、情绪强烈或需要更亲近的表达）时，可以在回复中使用 [voice] 标记（或调用 request_voice_reply 工具），两者选其一即可，切勿同时使用；未主动请求时系统也会按概率自动决定是否转为语音。"
+      },
+      "enable_llm_tool": {
+        "description": "启用主动请求语音工具",
+        "type": "bool",
+        "hint": "是否向 AI 暴露 request_voice_reply 工具。",
+        "default": true
+      },
+      "dual_output": {
+        "description": "同时发送语音和文字",
+        "type": "bool",
+        "hint": "开启后发送语音的同时保留去除 [voice] 标记后的原始文本。",
+        "default": false
+      }
+    }
+  },
+  "llm_optimizer_settings": {
+    "description": "小模型决策与语音优化设置",
+    "type": "object",
+    "hint": "由轻量小模型一次性完成：判断是否适合朗读、过滤口语化文本、标注语气词/停顿/情绪",
+    "items": {
+      "max_tts_length": {
+        "description": "最大允许朗读中文字数",
+        "type": "int",
+        "hint": "超过该中文字数默认拦下不朗读，只发文字（0 表示不限制）。",
+        "default": 500
+      },
+      "context_message_count": {
+        "description": "附带上下文条数",
+        "type": "int",
+        "hint": "传给小模型作为判断参考的最近聊天记录条数（默认 4 条，即最近两轮）。",
+        "default": 4
+      },
+      "can_speak_guidelines": {
+        "description": "是否朗读判断准则",
+        "type": "text",
+        "hint": "告诉小模型哪些内容适合朗读、哪些应该拦截只发文字。",
+        "default": "日常对话、问候、故事、解释和情绪表达都适合朗读；仅纯代码块、长链接、复杂表格或报错堆栈不适合朗读。如果用户在最新消息中明确要求朗读/用语音，或 ai_forced_voice 为 true，应尽量判定 can_speak=true 并做口语化精简。"
+      },
+      "allow_interjections": {
+        "description": "允许加入语气词",
+        "type": "bool",
+        "hint": "允许小模型在文本中加入 speech-2.8 原生语气词（如 (laughs)、(叹气) 等）；关闭时会禁用并自动清理。",
+        "default": true
+      },
+      "allow_pauses": {
+        "description": "允许加入停顿标记",
+        "type": "bool",
+        "hint": "允许小模型在文本中加入 MiniMax 停顿控制标记（如 <#0.5#>）；关闭时会禁用并自动清理。",
+        "default": true
+      },
+      "allow_sound_effects": {
+        "description": "允许自动选用场景音效",
+        "type": "bool",
+        "hint": "允许小模型在合适语境下选用 spacious_echo / auditorium_echo / lofi_telephone / robotic。",
+        "default": false
+      },
+      "allow_prosody_control": {
+        "description": "允许调节语速/语调/音量",
+        "type": "bool",
+        "hint": "允许小模型根据情绪微调 speed、pitch、vol；关闭后固定使用服务默认参数。",
+        "default": true
+      },
+      "custom_optimize_prompt": {
+        "description": "追加自定义优化要求",
+        "type": "text",
+        "hint": "可选。追加在内置 MiniMax 语音优化提示词之后。",
+        "default": ""
+      }
+    }
+  },
+  "debug_mode": {
+    "description": "调试日志",
+    "type": "bool",
+    "hint": "开启后在控制台输出小模型决策与优化 JSON 及中转请求详情。",
+    "default": false
+  }
+}
