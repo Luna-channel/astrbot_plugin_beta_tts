@@ -27,13 +27,17 @@
       "minimax_model_hint": {
         "description": "MiniMax 模型版本提示",
         "type": "string",
-        "hint": "auto 会自动根据 TTS Provider 配置的模型名判断是否包含 2.8 以开放原生语气词。",
+        "hint": "auto 会自动根据 TTS Provider 配置的模型名识别所属系列（speech-2.8 / 2.6 / 02 / 01），为不同模型启用对应的情绪、语气词与语种提示词。",
         "options": [
           "auto",
           "speech-2.8-hd",
           "speech-2.8-turbo",
           "speech-2.6-hd",
-          "speech-02-hd"
+          "speech-2.6-turbo",
+          "speech-02-hd",
+          "speech-02-turbo",
+          "speech-01-hd",
+          "speech-01-turbo"
         ],
         "default": "auto"
       }
@@ -89,7 +93,7 @@
         "description": "主动语音注入提示词",
         "type": "text",
         "hint": "会在每次对话请求末尾追加到系统提示词中。",
-        "default": "【语音发送提示】当你想用语音回复用户（如撒娇、安慰、讲悄悄话、情绪强烈或需要更亲近的表达）时，可以在回复中使用 [voice] 标记（或调用 request_voice_reply 工具），两者选其一即可，切勿同时使用；未主动请求时系统也会按概率自动决定是否转为语音。"
+        "default": "【语音发送提示】当你想用语音回复用户（如撒娇、安慰、讲悄悄话、情绪强烈或需要更亲近的表达）时，可以在回复中使用 [voice] 标记（仅标记，不额外附加任何内容，或调用 request_voice_reply 工具），两者选其一即可，切勿同时使用。"
       },
       "enable_llm_tool": {
         "description": "启用主动请求语音工具",
@@ -131,7 +135,7 @@
       "allow_interjections": {
         "description": "允许加入语气词",
         "type": "bool",
-        "hint": "允许小模型在文本中加入 speech-2.8 原生语气词（如 (laughs)、(叹气) 等）；关闭时会禁用并自动清理。",
+        "hint": "允许小模型在文本中加入 speech-2.8 原生语气词（如 (laughs)、(叹气) 等）；仅 speech-2.8 系列模型生效，关闭或非 2.8 模型时会自动禁用并清理。",
         "default": true
       },
       "allow_pauses": {
@@ -164,6 +168,12 @@
     "description": "调试日志",
     "type": "bool",
     "hint": "开启后在控制台输出小模型决策与优化 JSON 及中转请求详情。",
+    "default": false
+  },
+  "log_prompt_detail": {
+    "description": "输出完整上下文与提示词日志",
+    "type": "bool",
+    "hint": "开启后在控制台打印发给小模型的完整上下文参考与待处理台词（日常建议关闭以防刷屏，排查群聊上下文注入时开启）。",
     "default": false
   }
 }

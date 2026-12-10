@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 import random
 import re
-import uuid
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -15,72 +13,15 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 from astrbot.core import file_token_service
 from astrbot.core.message.components import Plain, Record
-from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
-PLUGIN_VERSION = "1.0.0"
-
-# 与 minimaxTTS-openai-adapter-main/app.py 对齐的情绪与音效枚举
-MINIMAX_EMOTIONS: dict[str, str] = {
-    "auto": "自动判断，无明显单一情绪或日常平淡陈述",
-    "happy": "开心、高兴、喜悦、撒娇、兴奋",
-    "sad": "悲伤、难过、委屈、失落",
-    "angry": "生气、愤怒、不满、训斥",
-    "fearful": "恐惧、害怕、紧张、慌张",
-    "disgusted": "厌恶、嫌弃、反感",
-    "surprised": "惊讶、吃惊、震惊",
-    "calm": "平静、冷静、舒缓、温柔安抚",
-    "neutral": "中性、自然、客观陈述",
-    "fluent": "流畅、生动、口语化闲聊",
-    "whisper": "耳语、气声、低语、悄悄话",
-}
-
-MINIMAX_SOUND_EFFECTS = {
-    "none",
-    "spacious_echo",
-    "auditorium_echo",
-    "lofi_telephone",
-    "robotic",
-}
-
-# Speech-2.8 原生 19 组语气词（MiniMax 引擎实际仅识别半角英文标签）
-_ZH_TO_EN_INTERJECTIONS: dict[str, str] = {
-    "笑声": "laughs",
-    "轻笑": "chuckle",
-    "咳嗽": "coughs",
-    "清嗓子": "clear-throat",
-    "呻吟": "groans",
-    "正常换气": "breath",
-    "喘气": "pant",
-    "吸气": "inhale",
-    "呼气": "exhale",
-    "倒吸气": "gasps",
-    "吸鼻子": "sniffs",
-    "叹气": "sighs",
-    "喷鼻息": "snorts",
-    "打嗝": "burps",
-    "咂嘴": "lip-smacking",
-    "哼唱": "humming",
-    "嘶嘶声": "hissing",
-    "嗯": "emm",
-    "喷嚏": "sneezes",
-}
-_ZH_INTERJECTION_RE = re.compile(
-    r"[（(]\s*("
-    + "|".join(re.escape(k) for k in sorted(_ZH_TO_EN_INTERJECTIONS, key=len, reverse=True))
-    + r")\s*[）)]"
+from .adapters import (
+    call_minimax_adapter,
+    get_minimax_spec,
+    sanitize_text_for_spec,
 )
-_EN_FULLWIDTH_INTERJECTION_RE = re.compile(
-    r"（\s*(laughs|chuckle|coughs|clear-throat|groans|breath|pant|inhale|exhale|gasps|sniffs|sighs|snorts|burps|lip-smacking|humming|hissing|emm|sneezes)\s*）",
-    re.IGNORECASE,
-)
-_INTERJECTION_TERMS = (*_ZH_TO_EN_INTERJECTIONS.values(), *_ZH_TO_EN_INTERJECTIONS.keys())
-INTERJECTION_TAG_RE = re.compile(
-    r"[（(]\s*(?:"
-    + "|".join(re.escape(t) for t in sorted(_INTERJECTION_TERMS, key=len, reverse=True))
-    + r")\s*[）)]",
-    re.IGNORECASE,
-)
-PAUSE_TAG_RE = re.compile(r"<#\s*\d+(?:\.\d+)?\s*#>")
+from .prompts import build_optimizer_prompts
+
+PLUGIN_VERSION = "1.1.0"
 
 
 @register(
@@ -125,6 +66,9 @@ class BetaTTSPlugin(Star):
 
     def _is_debug(self) -> bool:
         return bool(self.config.get("debug_mode", False))
+
+    def _is_prompt_log_enabled(self) -> bool:
+        return bool(self.config.get("log_prompt_detail", False))
 
     def _get_all_astrbot_profiles(self) -> list[tuple[str, str, float | None]]:
         """返回 AstrBot 当前所有配置分组 [(id, name, native_tts_prob), ...]。"""
@@ -356,7 +300,10 @@ class BetaTTSPlugin(Star):
                 logger.info("[BetaTTS] 小模型未返回结果且正文含代码块，跳过朗读")
             return
 
-        speak_text = self._sanitize_by_switches(speak_text)
+        speak_text = self._sanitize_by_switches(
+            speak_text,
+            model_name=self._resolve_minimax_model_name(tts_provider),
+        )
         if not speak_text.strip():
             return
 
@@ -413,6 +360,20 @@ class BetaTTSPlugin(Star):
             if isinstance(comp, Plain) and tag in comp.text:
                 comp.text = pattern.sub(" ", comp.text).strip()
 
+    @staticmethod
+    def _extract_msg_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    txt = str(part.get("text", "")).strip()
+                    if txt:
+                        parts.append(txt)
+            return " ".join(parts).strip()
+        return ""
+
     async def _get_recent_context(self, umo: str, limit: int) -> list[dict[str, str]]:
         if limit <= 0:
             return []
@@ -424,31 +385,40 @@ class BetaTTSPlugin(Star):
             conv = await cm.get_conversation(umo, cid)
             if not conv or not conv.history:
                 return []
-            history = json.loads(conv.history)
+            history = (
+                json.loads(conv.history)
+                if isinstance(conv.history, str)
+                else conv.history
+            )
             if not isinstance(history, list):
                 return []
-            recent = history[-limit:]
             formatted: list[dict[str, str]] = []
-            for msg in recent:
-                if isinstance(msg, dict):
-                    role = str(msg.get("role", ""))
-                    content = str(msg.get("content", ""))[:200]
-                    if content:
-                        formatted.append({"role": role, "content": content})
-            return formatted
+            for msg in history:
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role", ""))
+                if role not in ("user", "assistant"):
+                    continue
+                content = self._extract_msg_text(msg.get("content"))
+                if content:
+                    formatted.append({"role": role, "content": content[:300]})
+            return formatted[-limit:]
         except Exception as e:
             if self._is_debug():
                 logger.warning(f"[BetaTTS] 读取最近上下文失败: {e}")
             return []
 
-    def _is_speech_28_model(self, tts_provider: Any) -> bool:
-        hint = str(self._cfg("model_settings", "minimax_model_hint", "auto") or "auto")
-        if hint != "auto":
-            return "2.8" in hint
+    def _resolve_minimax_model_name(self, tts_provider: Any) -> str:
+        hint = str(self._cfg("model_settings", "minimax_model_hint", "auto") or "auto").strip()
+        if hint and hint != "auto":
+            return hint
         model_name = ""
         if hasattr(tts_provider, "get_model"):
-            model_name = str(tts_provider.get_model() or "")
-        return "2.8" in model_name
+            model_name = str(tts_provider.get_model() or "").strip()
+        if not model_name:
+            p_cfg = getattr(tts_provider, "provider_config", {}) or {}
+            model_name = str(p_cfg.get("model", "") or "").strip()
+        return model_name or "speech-2.8-hd"
 
     async def _run_llm_optimizer(
         self,
@@ -488,109 +458,49 @@ class BetaTTSPlugin(Star):
         ctx_cnt = int(
             self._cfg("llm_optimizer_settings", "context_message_count", 4) or 4
         )
-        is_28 = self._is_speech_28_model(tts_provider)
+        model_name = self._resolve_minimax_model_name(tts_provider)
         custom_prompt = str(
             self._cfg("llm_optimizer_settings", "custom_optimize_prompt", "") or ""
         ).strip()
 
-        rules = [
-            "你是一位专业的语音导演与文本预处理专家，负责一次性完成：① 判断内容是否适合朗读（can_speak）；② 将台词预处理为自然、有呼吸感和真人感的 MiniMax TTS 文本，并输出严格 JSON。",
-            "【零、是否适合朗读判断（can_speak）】",
-            f"0. 判断准则：{can_speak_guidelines or '日常对话、问候、故事、解释和情绪表达都适合朗读；仅纯代码块、长链接、复杂表格或报错堆栈不适合朗读。如果用户在最新消息中明确要求朗读/用语音，或 ai_forced_voice 为 true，应尽量判定 can_speak=true 并做口语化精简。'}",
-            "   若判定为 false，直接返回 {\"can_speak\": false} 即可。",
-            "",
-            "【一、文本清理与忠实保留（最高优先级）】",
-            "1. 仅移除或处理确实无法朗读的内容（颜文字、装饰符号 ★♪♥、Emoji、Markdown 标记 ** ## 反引号、纯舞台动作旁白、长链接/代码块）。",
-            "2. 将网络缩写或数字口癖转为可读口语（如 233→哈哈哈、666→厉害、555→呜呜呜），长链接/代码简化为口语概称。",
-            "3. 【铁律】只要不是不能朗读的内容，一律逐字输出原本的语言与原话！严禁翻译、严禁改换语种（英文保留英文、日文保留日文、粤语保留粤语、中英混杂保留原样），严禁擅自改写措辞或扩写剧情。",
-            "",
-            "【二、情绪与声音控制字段】",
-            "4. emotion（必选）：【默认原则】如果没有特别明确、强烈的单一情绪（如大哭、暴怒、耳语悄悄话、明显撒娇开心等），一律优先填 \"auto\"（让语音模型自然发挥）；仅在情绪非常明确时从以下选项中选择：",
-            "   - auto: 默认首选，日常对话/平淡陈述/混合情绪",
-            "   - happy: 开心、撒娇、兴奋、轻快上扬",
-            "   - sad: 悲伤、委屈、低落、失落",
-            "   - angry: 生气、恼怒、不满、训斥",
-            "   - fearful: 害怕、紧张、慌张",
-            "   - disgusted: 厌恶、嫌弃、反感",
-            "   - surprised: 惊讶、吃惊、震惊",
-            "   - calm: 平静、温柔安抚、舒缓淡定",
-            "   - neutral: 中性、自然、客观叙述",
-            "   - fluent: 生动、流畅、日常闲聊口语感",
-            "   - whisper: 耳语、气声、低语、贴近耳朵说悄悄话",
-        ]
-
-        if allow_interjections and is_28:
-            rules.extend([
-                "",
-                "【三、原生语气词（speech-2.8 支持，必须严格使用半角英文圆括号标签，禁止输出中文括号词）】",
-                "5. 可用英文标签与用法指导（每段台词建议 0~2 处，点到为止，禁止堆砌）：",
-                "   - 笑意/俏皮：(chuckle) 轻笑、微微笑意；(laughs) 开心大笑；(humming) 心情很好哼唱。",
-                "   - 呼吸/节奏：(breath) 长句间自然换气；(inhale) 吸气；(exhale) 呼气；(pant) 跑动喘气；(gasps) 震惊倒吸气。",
-                "   - 情绪/叹息：(sighs) 叹气、无奈或松一口气；(groans) 撒娇抱怨或疲惫呻吟；(sniffs) 委屈吸鼻子；(snorts) 傲娇喷鼻息。",
-                "   - 口语/动作：(emm) 思考犹豫嗯；(clear-throat) 清嗓子准备开口；(coughs) 咳嗽掩饰尴尬；(lip-smacking) 嘴馋咂嘴；(hissing) 嘶嘶声、(burps) 打嗝、(sneezes) 喷嚏 仅在明确场景使用。",
-                "   - 语气助词与拟声词尽量替换：若对话中出现拟声词或可对应发声的语气助词（如“咳咳”→(coughs) 或 (clear-throat)、“噗嗤/嘻嘻/呵呵”→(chuckle)、“唉/哎”→(sighs)、“哼”→(snorts)、“阿嚏”→(sneezes)、独立大笑“哈哈哈”→(laughs)、“唔/嗯...”→(emm)），尽量替换为对应的半角英文标签；若没有合适对应（如普通句尾助词“呀/呢/嘛/啦”等），则保留原样，切勿强求硬塞。",
-                "   示例：\"喂？(chuckle) 猜猜我现在在干嘛呀？\"",
-            ])
-        else:
-            rules.append("5. 【禁止】在 text 中加入任何括号语气词（如 (laughs)、(chuckle)、(sighs)、(轻笑)、(叹气) 等）。")
-
-        if allow_pauses:
-            rules.extend([
-                "",
-                "【四、停顿控制（写在 text 正文中）】",
-                "6. 可在转折、思考、卖关子或换气处插入 <#秒数#>（支持 0.01~99.99，日常对话推荐 0.3~1.2），切忌每句都加：",
-                "   - 短停顿/犹豫：<#0.3#> ~ <#0.5#>",
-                "   - 明显转折/吊胃口：<#0.8#> ~ <#1.2#>",
-                "   示例：\"等一下<#0.6#>我想想怎么跟你说比较好。\"",
-            ])
-        else:
-            rules.append("6. 【禁止】在 text 中加入任何 <#...#> 停顿标记。")
-
-        if allow_sfx:
-            rules.extend([
-                "",
-                "【五、场景音效（sound_effects）】",
-                "7. 日常对话填 \"none\"；仅在明确剧情场景选用：lofi_telephone（打电话/语音通话/对讲机）、spacious_echo（空旷房间回声）、auditorium_echo（大礼堂混响）、robotic（机械音/机器人）。",
-            ])
-        else:
-            rules.append('7. sound_effects 固定输出 "none"。')
-
-        if allow_prosody:
-            rules.extend([
-                "",
-                "【六、韵律与微调参数（严格保护原声音色）】",
-                "8. speed（语速，0.5~2.0，默认 1.0）：最多允许按情绪小幅微调语速（如撒娇/激动 1.05~1.15，安慰/耳语/低落 0.85~0.95），日常保持 1.0。",
-                "9. pitch（音高/语调，默认 0）、vol（音量，默认 1.0）、modify_pitch / intensity / timbre（声音修饰，默认 0）：【重要】没有极特殊情况严禁修改音色与音高，这些字段必须保持默认值（pitch=0, vol=1.0, modify_pitch=0, intensity=0, timbre=0）。",
-                "10. language_boost（语种增强，默认 \"auto\"）：若待朗读文本包含多种语言（如中英混杂/中日混杂等），一律设为 \"auto\"；若为单一语言且用户在上下文中明确要求特定语种/方言（如粤语/英语/日语/韩语），则选择对应值（\"Chinese,Yue\" / \"English\" / \"Japanese\" / \"Korean\"），否则保持 \"auto\"。",
-            ])
-        else:
-            rules.append("8. speed=1.0, pitch=0, vol=1.0, language_boost=\"auto\", modify_pitch=0, intensity=0, timbre=0。")
-
-        if custom_prompt:
-            rules.append(f"\n【附加要求】{custom_prompt}")
-
-        rules.append(
-            '\n严格只输出一个合法 JSON 对象（不要 Markdown 代码块或任何解释），格式如下：\n'
-            '{"can_speak": true, "text": "优化后的台词", "emotion": "auto", "sound_effects": "none", '
-            '"speed": 1.0, "pitch": 0, "vol": 1.0, "language_boost": "auto", '
-            '"modify_pitch": 0, "intensity": 0, "timbre": 0}'
+        guidelines = (
+            can_speak_guidelines
+            or "日常对话、问候、故事、解释和情绪表达都适合朗读；仅纯代码块、长链接、复杂表格或报错堆栈不适合朗读。如果用户在最新消息中明确要求朗读/用语音，或 ai_forced_voice 为 true，应尽量判定 can_speak=true 并做口语化精简。"
         )
-
+        spec = get_minimax_spec(model_name=model_name)
         recent_context = await self._get_recent_context(umo, ctx_cnt)
-        user_msg = str(getattr(event, "message_str", "") or "")[:200]
-        context_lines = [f"- {m['role']}: {m['content']}" for m in recent_context]
-        context_block = (
-            "【近期对话参考（仅用于判断情绪与朗读意图，切勿混入输出）】\n"
-            + ("\n".join(context_lines) + "\n" if context_lines else "")
-            + f"- 当前用户消息: {user_msg}\n"
-            + f"- ai_forced_voice: {str(force_tts).lower()}\n\n"
+        user_msg = str(getattr(event, "message_str", "") or "")[:300]
+        is_group = bool(event.get_group_id()) if hasattr(event, "get_group_id") else (":GroupMessage:" in umo)
+        sender_name = str(event.get_sender_name() or "").strip() if hasattr(event, "get_sender_name") else ""
+        if self._is_debug():
+            logger.info(
+                f"[BetaTTS] 上下文注入: 场景={'群聊' if is_group else '私聊'}, "
+                f"历史条数={len(recent_context)}, 当前用户={sender_name or '-'}, 当前消息={user_msg!r}"
+            )
+        system_prompt, user_prompt = build_optimizer_prompts(
+            spec,
+            text=text,
+            guidelines=guidelines,
+            recent_context=recent_context,
+            user_msg=user_msg,
+            force_tts=force_tts,
+            is_group=is_group,
+            sender_name=sender_name,
+            allow_interjections=allow_interjections,
+            allow_pauses=allow_pauses,
+            allow_sfx=allow_sfx,
+            allow_prosody=allow_prosody,
+            custom_prompt=custom_prompt,
         )
+
+        if self._is_prompt_log_enabled():
+            logger.info(f"[BetaTTS] 小模型完整上下文与输入:\n{user_prompt}")
 
         try:
             resp = await self.context.llm_generate(
                 chat_provider_id=llm_id,
-                prompt=f"{context_block}请处理以下待朗读原文（记住：除不可朗读内容和语气/停顿标签外，一律保留原本的语言和原话，禁止翻译或改写）：\n{text}",
-                system_prompt="\n".join(rules),
+                prompt=user_prompt,
+                system_prompt=system_prompt,
             )
             raw = (resp.completion_text or "").strip()
             parsed = self._parse_json_object(raw)
@@ -617,20 +527,18 @@ class BetaTTSPlugin(Star):
             except json.JSONDecodeError:
                 return None
 
-    def _sanitize_by_switches(self, text: str) -> str:
-        if not self._cfg("llm_optimizer_settings", "allow_interjections", True):
-            text = INTERJECTION_TAG_RE.sub("", text)
-        else:
-            # 将中文语气词统一规范为 MiniMax 实际识别的半角英文标签
-            text = _ZH_INTERJECTION_RE.sub(
-                lambda m: f"({_ZH_TO_EN_INTERJECTIONS[m.group(1)]})", text
-            )
-            text = _EN_FULLWIDTH_INTERJECTION_RE.sub(
-                lambda m: f"({m.group(1).lower()})", text
-            )
-        if not self._cfg("llm_optimizer_settings", "allow_pauses", True):
-            text = PAUSE_TAG_RE.sub("", text)
-        return re.sub(r"\s+", " ", text).strip()
+    def _sanitize_by_switches(self, text: str, *, model_name: str = "") -> str:
+        spec = get_minimax_spec(model_name=model_name)
+        return sanitize_text_for_spec(
+            text,
+            spec,
+            allow_interjections=bool(
+                self._cfg("llm_optimizer_settings", "allow_interjections", True)
+            ),
+            allow_pauses=bool(
+                self._cfg("llm_optimizer_settings", "allow_pauses", True)
+            ),
+        )
 
     # =========================================================================
     # 第 4 步：对接 minimaxTTS-openai-adapter 与 Record 组装
@@ -679,93 +587,18 @@ class BetaTTSPlugin(Star):
         sound_effect: str,
         prosody: dict[str, Any],
     ) -> str:
-        p_cfg = getattr(tts_provider, "provider_config", {}) or {}
-        api_base = str(
-            p_cfg.get("api_base") or "https://api.openai.com/v1"
-        ).rstrip("/")
-        if api_base.endswith("/audio/speech"):
-            endpoint = api_base
-        else:
-            endpoint = f"{api_base}/audio/speech"
-
-        api_key = str(
-            getattr(tts_provider, "chosen_api_key", "") or p_cfg.get("api_key", "")
+        return await call_minimax_adapter(
+            http_client=self._http_client,
+            tts_provider=tts_provider,
+            text=text,
+            emotion=emotion,
+            sound_effect=sound_effect,
+            prosody=prosody,
+            allow_prosody_control=bool(
+                self._cfg("llm_optimizer_settings", "allow_prosody_control", True)
+            ),
+            debug_mode=self._is_debug(),
         )
-        model = str(
-            (tts_provider.get_model() if hasattr(tts_provider, "get_model") else "")
-            or p_cfg.get("model", "")
-            or "speech-2.8-hd"
-        )
-        voice = str(
-            getattr(tts_provider, "voice", "") or p_cfg.get("openai-tts-voice", "alloy")
-        )
-
-        payload: dict[str, Any] = {
-            "model": model,
-            "voice": voice,
-            "input": text,
-            "response_format": "wav",
-        }
-        if emotion and emotion in MINIMAX_EMOTIONS and emotion != "auto":
-            payload["emotion"] = emotion
-        if (
-            sound_effect
-            and sound_effect in MINIMAX_SOUND_EFFECTS
-            and sound_effect != "none"
-        ):
-            payload["sound_effects"] = sound_effect
-
-        if self._cfg("llm_optimizer_settings", "allow_prosody_control", True):
-            speed = prosody.get("speed")
-            if isinstance(speed, (int, float)) and 0.5 <= float(speed) <= 2.0:
-                payload["speed"] = float(speed)
-
-            pitch = prosody.get("pitch")
-            if isinstance(pitch, (int, float)) and -12 <= int(pitch) <= 12 and int(pitch) != 0:
-                payload["pitch"] = int(pitch)
-
-            vol = prosody.get("vol")
-            if isinstance(vol, (int, float)) and 0.0 < float(vol) <= 10.0 and float(vol) != 1.0:
-                payload["vol"] = float(vol)
-
-            lang = str(prosody.get("language_boost") or "").strip()
-            if lang and lang.lower() != "auto":
-                payload["language_boost"] = lang
-
-            for mod_key in ("modify_pitch", "intensity", "timbre"):
-                m_val = prosody.get(mod_key)
-                if (
-                    isinstance(m_val, (int, float))
-                    and -100 <= int(m_val) <= 100
-                    and int(m_val) != 0
-                ):
-                    payload[mod_key] = int(m_val)
-
-        if self._is_debug():
-            logger.info(
-                f"[BetaTTS] 请求中转服务 {endpoint} | emotion={payload.get('emotion', 'auto')}, sfx={payload.get('sound_effects', 'none')}"
-            )
-
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        if self._http_client is not None:
-            resp = await self._http_client.post(endpoint, headers=headers, json=payload)
-        else:
-            async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
-                resp = await client.post(endpoint, headers=headers, json=payload)
-        resp.raise_for_status()
-        if not resp.content:
-            raise RuntimeError("MiniMax 中转返回空音频数据")
-
-        content_type = resp.headers.get("content-type", "").lower()
-        ext = "mp3" if "mpeg" in content_type or "mp3" in content_type else "wav"
-        temp_dir = Path(get_astrbot_temp_path())
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        out_path = temp_dir / f"beta_tts_{uuid.uuid4().hex[:12]}.{ext}"
-        out_path.write_bytes(resp.content)
-        return str(out_path)
 
     async def _build_record_component(self, audio_path: str, text: str) -> Record:
         global_cfg = self.context.get_config()
@@ -856,3 +689,35 @@ class BetaTTSPlugin(Star):
             self.config.save_config()
 
         yield event.plain_result(f"✅ 已将分组 '{target_name}' 的语音概率更新为 {new_prob:.2f}")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("beta_tts_debug")
+    async def cmd_toggle_debug(self, event: AstrMessageEvent):
+        """快捷开关调试日志（debug_mode）或完整上下文日志（log_prompt_detail）。"""
+        parts = event.message_str.strip().split()
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+
+        if arg in ("prompt", "context", "ctx"):
+            new_val = not self._is_prompt_log_enabled()
+            self.config["log_prompt_detail"] = new_val
+            if isinstance(self.config, AstrBotConfig):
+                self.config.save_config()
+            state = "开启" if new_val else "关闭"
+            yield event.plain_result(f"✅ 已{state}完整上下文与提示词日志（log_prompt_detail={new_val}）")
+            return
+
+        if arg in ("on", "true", "1", "开"):
+            new_val = True
+        elif arg in ("off", "false", "0", "关"):
+            new_val = False
+        else:
+            new_val = not self._is_debug()
+
+        self.config["debug_mode"] = new_val
+        if isinstance(self.config, AstrBotConfig):
+            self.config.save_config()
+        state = "开启" if new_val else "关闭"
+        yield event.plain_result(
+            f"✅ 已{state}调试日志（debug_mode={new_val}）。\n"
+            f"如需同时查看完整注入上下文，可发送：/beta_tts_debug context"
+        )

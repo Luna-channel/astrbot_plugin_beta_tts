@@ -1,6 +1,6 @@
 name: beta_tts
 display_name: 小贝的智能语音优化
 desc: 小贝的智能语音优化（MiniMax专用）- 结合轻量 LLM 决策与语音优化的智能 TTS 策略插件
-version: v1.0.0
+version: v1.1.0
 author: 柯尔
 repo: https://github.com/Luna-channel/astrbot_plugin_beta_tts
