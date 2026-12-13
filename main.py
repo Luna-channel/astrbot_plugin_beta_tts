@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import re
@@ -8,7 +9,7 @@ from typing import Any
 import httpx
 
 from astrbot.api import AstrBotConfig, llm_tool, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, ResultContentType, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 from astrbot.core import file_token_service
@@ -190,6 +191,8 @@ class BetaTTSPlugin(Star):
         if not self.config.get("enabled", True):
             return
 
+        self._hook_segmented_stream(event)
+
         # 若关闭工具开关，则从本次请求工具集中移除 request_voice_reply
         if not self._cfg("trigger_settings", "enable_llm_tool", True) and req.func_tool:
             try:
@@ -221,7 +224,15 @@ class BetaTTSPlugin(Star):
             return
 
         result = event.get_result()
-        if not result or not result.chain or not result.is_llm_result():
+        # 流式输出时文字已逐段发出，这里收到的是汇总后的全文
+        is_stream = (
+            result is not None
+            and result.result_content_type == ResultContentType.STREAMING_FINISH
+        )
+        if not result or not result.chain or not (result.is_llm_result() or is_stream):
+            return
+        if is_stream and event.get_extra("_beta_tts_segmented", False):
+            # 已在流式分段时逐句发过语音
             return
 
         plain_comps = [c for c in result.chain if isinstance(c, Plain)]
@@ -277,6 +288,13 @@ class BetaTTSPlugin(Star):
                 )
             return
 
+        # 非流式且 AstrBot 开启了分段回复：按同样的规则切段，每段一条语音
+        if not is_stream:
+            segments = self._split_like_astrbot(event, cleaned_text)
+            if len(segments) > 1:
+                await self._send_segmented_voice(event, result, segments, tts_provider)
+                return
+
         # 步骤 3：小模型一次性完成“是否适合朗读 + 口语化优化 + 语气/情绪/停顿标注”
         speak_text = cleaned_text
         emotion = "auto"
@@ -324,6 +342,10 @@ class BetaTTSPlugin(Star):
             return
 
         record_comp = await self._build_record_component(audio_path, speak_text)
+        if is_stream:
+            # 流式结束的结果不会再被发送，语音单独补发一条
+            await event.send(MessageChain(chain=[record_comp]))
+            return
         dual_output = bool(self._cfg("trigger_settings", "dual_output", False))
 
         new_chain = []
@@ -539,6 +561,200 @@ class BetaTTSPlugin(Star):
                 self._cfg("llm_optimizer_settings", "allow_pauses", True)
             ),
         )
+
+    # =========================================================================
+    # 分段语音：每段单独优化、合成
+    # =========================================================================
+
+    async def _speak_segment(self, event: AstrMessageEvent, tts_provider: Any, text: str) -> str:
+        """一段文字：小模型优化后走 MiniMax 中转；判定不朗读时返回空路径。"""
+        opt = await self._run_llm_optimizer(event, text, tts_provider, force_tts=True)
+        if opt is not None and opt.get("can_speak") in (False, "false", "False"):
+            return ""
+        if opt is None and "```" in text:
+            return ""
+        prosody = dict(opt or {})
+        speak_text = self._sanitize_by_switches(
+            (opt or {}).get("text") or text,
+            model_name=self._resolve_minimax_model_name(tts_provider),
+        )
+        if not speak_text.strip():
+            return ""
+        try:
+            return await self._synthesize_audio(
+                tts_provider=tts_provider,
+                text=speak_text,
+                emotion=prosody.get("emotion") or "auto",
+                sound_effect=prosody.get("sound_effects") or "none",
+                prosody=prosody,
+            )
+        except Exception as e:
+            logger.warning(f"[BetaTTS] 分段语音合成失败，这段只发文字: {e}")
+            return ""
+
+    # =========================================================================
+    # 非流式分段回复：照 AstrBot 的分段规则切段，每段一条语音
+    # =========================================================================
+
+    def _split_like_astrbot(self, event: AstrMessageEvent, text: str) -> list[str]:
+        """按当前会话的“分段回复”设置切分文本（与 AstrBot result_decorate 阶段一致）。"""
+        try:
+            conf = self.context.get_config(umo=event.unified_msg_origin)
+            seg_cfg = conf.get("platform_settings", {}).get("segmented_reply", {})
+        except Exception:
+            return [text]
+        if not seg_cfg.get("enable", False):
+            return [text]
+        if event.get_platform_name() in ("qq_official_webhook", "weixin_official_account", "dingtalk"):
+            return [text]
+        if len(text) > int(seg_cfg.get("words_count_threshold", 150) or 0):
+            return [text]
+
+        if seg_cfg.get("split_mode", "regex") == "words":
+            words = seg_cfg.get("split_words") or ["。", "？", "！", "~", "…"]
+            escaped = sorted((re.escape(w) for w in words), key=len, reverse=True)
+            parts = []
+            for content, _ in re.findall(f"(.*?({'|'.join(escaped)})|.+$)", text, re.DOTALL):
+                for w in words:
+                    if content.endswith(w):
+                        content = content[: -len(w)]
+                        break
+                parts.append(content)
+        else:
+            try:
+                parts = re.findall(seg_cfg.get("regex", ""), text, re.DOTALL | re.MULTILINE)
+            except re.error:
+                parts = re.findall(r".*?[。？！~…]+|.+$", text, re.DOTALL | re.MULTILINE)
+
+        cleanup = seg_cfg.get("content_cleanup_rule", "")
+        segments = []
+        for part in parts:
+            if not isinstance(part, str):
+                continue
+            if cleanup:
+                try:
+                    part = re.sub(cleanup, "", part)
+                except re.error:
+                    pass
+            if part.strip():
+                segments.append(part.strip())
+        return segments or [text]
+
+    async def _send_segmented_voice(
+        self, event: AstrMessageEvent, result: Any, segments: list[str], tts_provider: Any
+    ) -> None:
+        """每段并发合成语音，按段排好消息链；某段不朗读或失败时保留这段文字。"""
+
+        async def one(seg: str) -> str:
+            try:
+                return await self._speak_segment(event, tts_provider, seg)
+            except Exception as e:
+                logger.warning(f"[BetaTTS] 分段语音合成失败，保留文字: {e}")
+                return ""
+
+        paths = await asyncio.gather(*(one(seg) for seg in segments))
+        if not any(paths):
+            return
+
+        dual_output = bool(self._cfg("trigger_settings", "dual_output", False))
+        parts: list[Any] = []
+        for seg, path in zip(segments, paths):
+            if path:
+                parts.append(await self._build_record_component(path, seg))
+                if dual_output:
+                    parts.append(Plain(seg))
+            else:
+                parts.append(Plain(seg))
+
+        new_chain: list[Any] = []
+        inserted = False
+        for comp in result.chain:
+            if isinstance(comp, Plain):
+                if not inserted:
+                    new_chain.extend(parts)
+                    inserted = True
+            else:
+                new_chain.append(comp)
+        result.chain = new_chain
+
+    # =========================================================================
+    # 流式输出：AstrBot 实时分段时每切出一句就调用一次 event.send，逐句发语音
+    # =========================================================================
+
+    def _hook_segmented_stream(self, event: AstrMessageEvent) -> None:
+        """只包装本条消息的 event。QQ 等不支持流式的平台在“实时分段”策略下，
+        AstrBot 会按句调用 event.send；这期间把每句纯文字也合成语音发出。"""
+        # Live 模式（WebChat 实时语音）的流里是音频，不处理
+        if event.get_extra("_beta_tts_stream_hooked", False) or event.get_extra("action_type") == "live":
+            return
+        event.set_extra("_beta_tts_stream_hooked", True)
+        original_streaming = event.send_streaming
+        original_send = event.send
+
+        async def sentence_send(message: Any) -> Any:
+            comps = getattr(message, "chain", None) or []
+            if len(comps) != 1 or not isinstance(comps[0], Plain) or not comps[0].text.strip():
+                return await original_send(message)
+            text = await self._voice_for_sentence(event, comps[0].text, original_send)
+            if text:
+                return await original_send(MessageChain(chain=[Plain(text)]))
+            return None
+
+        async def send_streaming(generator: Any, use_fallback: bool = False) -> Any:
+            if not use_fallback:
+                return await original_streaming(generator, use_fallback)
+            event.set_extra("_beta_tts_segmented", True)
+            had_own_send = "send" in vars(event)
+            event.send = sentence_send
+            try:
+                return await original_streaming(generator, use_fallback)
+            finally:
+                if had_own_send:
+                    event.send = original_send
+                else:
+                    del event.send
+
+        event.send_streaming = send_streaming
+
+    async def _voice_for_sentence(self, event: AstrMessageEvent, text: str, send: Any) -> str:
+        """处理流式分段的一句：需要时合成并发送语音。返回仍需发送的文字（空字符串表示不发文字）。"""
+        enable_tag = bool(self._cfg("trigger_settings", "enable_voice_tag", True))
+        voice_tag = str(self._cfg("trigger_settings", "voice_tag", "[voice]") or "[voice]")
+        text, has_tag = self._strip_voice_tag(text, voice_tag if enable_tag else "")
+        if has_tag:
+            event.set_extra("_beta_tts_stream_forced", True)
+        if not text:
+            return ""
+
+        forced = bool(event.get_extra("_beta_tts_tool_requested", False)) or bool(
+            event.get_extra("_beta_tts_stream_forced", False)
+        )
+        if not forced:
+            # 概率每条回复只掷一次
+            hit = event.get_extra("_beta_tts_stream_hit", None)
+            if hit is None:
+                _, prob = self._get_profile_probability(event.unified_msg_origin)
+                hit = random.random() <= prob
+                event.set_extra("_beta_tts_stream_hit", hit)
+            if not hit:
+                return text
+
+        tts_provider = await self._resolve_tts_provider(event.unified_msg_origin)
+        if tts_provider is None:
+            return text
+        try:
+            audio_path = await self._speak_segment(event, tts_provider, text)
+        except Exception as e:
+            logger.warning(f"[BetaTTS] 流式分段语音合成失败，只发文字: {e}")
+            return text
+        if not audio_path:
+            return text
+
+        dual_output = bool(self._cfg("trigger_settings", "dual_output", False))
+        if dual_output:
+            await send(MessageChain(chain=[Plain(text)]))
+        await send(MessageChain(chain=[await self._build_record_component(audio_path, text)]))
+        return ""
 
     # =========================================================================
     # 第 4 步：对接 minimaxTTS-openai-adapter 与 Record 组装
