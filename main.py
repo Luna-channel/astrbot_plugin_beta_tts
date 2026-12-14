@@ -23,7 +23,7 @@ from .adapters import (
 )
 from .prompts import build_optimizer_prompts
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 _FORCE_ORIGINAL_MARKER = "__original__"
 _RESET_WORDS = frozenset({"reset", "clear", "inherit", "default", "重置", "清除", "默认", "继承"})
 _SCOPE_SESSION_WORDS = frozenset({"here", "session", "window", "当前", "窗口", "本窗口", "单窗口", "本群"})

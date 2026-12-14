@@ -9,6 +9,19 @@
 
 ## 📋 更新日志
 
+### v1.2.0 (2026-12-14)
+- **多语言朗读（支持单窗口 / 所在组 / 全部三级控制 & 单轮动态切换）**：
+  - 新增 `tts_language`、`profile_languages`、`session_languages` 配置项与 `/beta_tts_lang [here|group|all] [语言|off|reset]` 管理员指令，优先级：**单轮工具指定 > 单窗口 > 所在分组 > 全局**。
+  - 目标语言（支持任意外语与方言，如英语、日语、粤语、四川话等）直接作为语言要求字段注入小模型提示词，由小模型一次性完成口语化翻译并输出对应的 `language_boost`，文字消息保持原文；同时支持 `request_voice_reply(language=...)` 单轮临时切换语种。
+  - 底层按 MiniMax 官方 40 种标准语种与模型代际做安全防呆校验，遇到方言或 `speech-02` / `01` 不支持的 `Persian`、`Filipino`、`Tamil` 时自动显式回退 `language_boost="auto"`。
+- **小模型优化一键开关**：
+  - 新增 `enable_optimizer` 配置项与 `/beta_tts_opt [on|off]` 管理员指令；关闭后跳过轻量小模型调用，仅执行本地字数上限拦截、代码块拦截与括号清洗后直接送交 TTS 合成。
+- **流式输出兼容与 Bug 修复**：
+  - 支持流式输出结束后（`STREAMING_FINISH`）使用汇总全文走一次小模型与 TTS，主动补发一条完整语音（自动跳过 Live 实时语音模式）。
+  - 修复去掉 `[voice]` 占位符时吞掉换行符 `\n`、导致 AstrBot 按空行分段回复失效的问题。
+  - 修复配置项 `minimax_model_hint` 在底层 `call_minimax_adapter` 中未透传生效的隐藏问题。
+  - 感谢 [@chenluQwQ](https://github.com/chenluQwQ) 提交 PR #1 与 PR #2 的贡献！
+
 ### v1.1.0 (2026-12-10)
 - **架构重构**：拆分独立模块 `adapters.py`（平台能力规范与适配）与 `prompts.py`（模块化提示词流水线），逻辑更清晰、易于扩展。
 - **MiniMax 分模型精准适配**：
