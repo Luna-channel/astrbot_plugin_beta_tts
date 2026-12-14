@@ -40,34 +40,63 @@ MINIMAX_SOUND_EFFECTS_DESC: dict[str, str] = {
 
 MINIMAX_SOUND_EFFECTS: set[str] = set(MINIMAX_SOUND_EFFECTS_DESC.keys())
 
+# MiniMax T2A V2 官方支持的全部 40 种标准 language_boost 枚举值
+MINIMAX_ALL_LANGUAGES: frozenset[str] = frozenset({
+    "Chinese",
+    "Chinese,Yue",
+    "English",
+    "Japanese",
+    "Korean",
+    "French",
+    "German",
+    "Spanish",
+    "Russian",
+    "Italian",
+    "Portuguese",
+    "Arabic",
+    "Turkish",
+    "Dutch",
+    "Ukrainian",
+    "Vietnamese",
+    "Indonesian",
+    "Thai",
+    "Polish",
+    "Romanian",
+    "Greek",
+    "Czech",
+    "Finnish",
+    "Hindi",
+    "Bulgarian",
+    "Danish",
+    "Hebrew",
+    "Malay",
+    "Persian",
+    "Slovak",
+    "Swedish",
+    "Croatian",
+    "Filipino",
+    "Hungarian",
+    "Norwegian",
+    "Slovenian",
+    "Catalan",
+    "Nynorsk",
+    "Tamil",
+    "Afrikaans",
+})
+
+# 小写索引 → 官方标准大小写映射（用于校验并规范化小模型输出的 language_boost）
+_MINIMAX_LANG_CANONICAL: dict[str, str] = {
+    code.lower(): code for code in MINIMAX_ALL_LANGUAGES
+}
+_MINIMAX_LANG_CANONICAL["chinese, yue"] = "Chinese,Yue"
+
 MINIMAX_LANGUAGES: dict[str, str] = {
-    "auto": "混合语言（如中英夹杂含英文单词/缩写、中日混杂等）或无法确定时一律选此项",
+    "auto": "混合语言（如中英夹杂含英文单词/缩写、中日混杂等）、方言或无法确定时一律选此项",
     "Chinese": "纯中文 / 普通话",
     "Chinese,Yue": "粤语 / 广东话（对话为粤语或用户明确要求用粤语输出）",
     "English": "纯英文 / 英语",
     "Japanese": "纯日文 / 日语",
     "Korean": "纯韩文 / 韩语",
-}
-
-# 朗读语言别名（中文名 / 缩写 → MiniMax language_boost 标准名）
-_LANGUAGE_ALIASES: dict[str, str] = {
-    "中文": "Chinese", "普通话": "Chinese", "汉语": "Chinese", "zh": "Chinese",
-    "zh-cn": "Chinese", "mandarin": "Chinese",
-    "粤语": "Chinese,Yue", "广东话": "Chinese,Yue", "yue": "Chinese,Yue",
-    "cantonese": "Chinese,Yue", "chinese,yue": "Chinese,Yue",
-    "英语": "English", "英文": "English", "en": "English", "eng": "English",
-    "日语": "Japanese", "日文": "Japanese", "ja": "Japanese", "jp": "Japanese",
-    "韩语": "Korean", "韩文": "Korean", "ko": "Korean", "kr": "Korean",
-    "法语": "French", "法文": "French", "fr": "French",
-    "德语": "German", "德文": "German", "de": "German",
-    "西班牙语": "Spanish", "西语": "Spanish", "es": "Spanish",
-    "俄语": "Russian", "俄文": "Russian", "ru": "Russian",
-    "意大利语": "Italian", "it": "Italian",
-    "葡萄牙语": "Portuguese", "pt": "Portuguese",
-    "阿拉伯语": "Arabic", "ar": "Arabic",
-    "泰语": "Thai", "th": "Thai",
-    "越南语": "Vietnamese", "vi": "Vietnamese",
-    "印尼语": "Indonesian", "id": "Indonesian",
 }
 
 # 表示“保持原文语言、不翻译”的输入
@@ -76,20 +105,17 @@ _KEEP_ORIGINAL_WORDS: frozenset[str] = frozenset(
 )
 
 
-def resolve_tts_language(name: str) -> str:
-    """把用户填写的朗读语言解析为 MiniMax language_boost 标准名。
+def is_keep_original_language(name: str) -> bool:
+    """判断用户输入是否表示“保持原文语言、不翻译”。"""
+    return str(name or "").strip().lower() in _KEEP_ORIGINAL_WORDS
 
-    返回空字符串表示保持原文语言（不翻译）。未收录的语言名首字母大写后原样返回。
-    """
+
+def clean_target_language(name: str) -> str:
+    """清理用户或工具输入的目标语言文本；若表示保持原文则返回空字符串。"""
     raw = str(name or "").strip()
-    low = raw.lower()
-    if low in _KEEP_ORIGINAL_WORDS:
+    if is_keep_original_language(raw):
         return ""
-    if low in _LANGUAGE_ALIASES:
-        return _LANGUAGE_ALIASES[low]
-    if raw in _LANGUAGE_ALIASES:
-        return _LANGUAGE_ALIASES[raw]
-    return raw[:1].upper() + raw[1:]
+    return raw
 
 
 MINIMAX_NUMERIC_PARAMS: list[dict[str, Any]] = [
@@ -245,6 +271,24 @@ class PlatformPromptSpec:
     pause_range_desc: str = "0.01~99.99 秒，日常对话推荐 0.3~1.0"
     unsupported_languages: frozenset[str] = field(default_factory=frozenset)
     output_template: dict[str, Any] = field(default_factory=dict)
+
+    def is_language_supported(self, lang: str) -> bool:
+        """检查当前模型系列是否原生支持指定标准语种的 language_boost。"""
+        return (
+            lang in MINIMAX_ALL_LANGUAGES
+            and lang.lower() not in self.unsupported_languages
+        )
+
+
+def normalize_language_boost(raw_lang: str, spec: PlatformPromptSpec) -> str:
+    """校验并规范化小模型输出的 language_boost，不在当前模型支持列表内时安全回退 'auto'。"""
+    low = str(raw_lang or "").strip().lower()
+    if not low or low == "auto":
+        return "auto"
+    canonical = _MINIMAX_LANG_CANONICAL.get(low)
+    if not canonical or not spec.is_language_supported(canonical):
+        return "auto"
+    return canonical
 
 
 MINIMAX_OUTPUT_TEMPLATE: dict[str, Any] = {
@@ -420,6 +464,7 @@ async def call_minimax_adapter(
     sound_effect: str,
     prosody: dict[str, Any],
     allow_prosody_control: bool,
+    spec: PlatformPromptSpec | None = None,
     debug_mode: bool = False,
 ) -> str:
     """调用 OpenAI TTS 兼容的 minimaxTTS-openai-adapter 合成音频文件。"""
@@ -441,7 +486,7 @@ async def call_minimax_adapter(
         getattr(tts_provider, "voice", "") or p_cfg.get("openai-tts-voice", "alloy")
     )
 
-    spec = get_minimax_spec(model_name=model)
+    spec = spec or get_minimax_spec(model_name=model)
     payload: dict[str, Any] = {
         "model": model,
         "voice": voice,
@@ -461,12 +506,10 @@ async def call_minimax_adapter(
     ):
         payload["sound_effects"] = sound_effect
 
-    lang = str(prosody.get("language_boost") or "").strip()
-    if lang and lang.lower() != "auto":
-        if lang.lower() in spec.unsupported_languages:
-            payload["language_boost"] = "auto"
-        else:
-            payload["language_boost"] = lang
+    raw_lang = str(prosody.get("language_boost") or "").strip()
+    if raw_lang and raw_lang.lower() != "auto":
+        # 校验是否在官方 40 语种及当前模型支持范围内；不合法或不支持时显式回退为 auto
+        payload["language_boost"] = normalize_language_boost(raw_lang, spec)
 
     if allow_prosody_control:
         speed = prosody.get("speed")

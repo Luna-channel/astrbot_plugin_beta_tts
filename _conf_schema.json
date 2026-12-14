@@ -93,7 +93,7 @@
         "description": "主动语音注入提示词",
         "type": "text",
         "hint": "会在每次对话请求末尾追加到系统提示词中。",
-        "default": "【语音发送提示】当你想用语音回复用户（如撒娇、安慰、讲悄悄话、情绪强烈或需要更亲近的表达）时，可以在回复中使用 [voice] 标记（仅标记，不额外附加任何内容，或调用 request_voice_reply 工具），两者选其一即可，切勿同时使用。"
+        "default": "【语音发送提示】当你想用语音回复用户（如撒娇、安慰、讲悄悄话、情绪强烈或需要更亲近的表达）时，可以在回复中使用 [voice] 标记（仅标记，不额外附加任何内容），或调用 request_voice_reply 工具（若用户要求用特定语言/方言说语音且文字保持原语言，请调用该工具并填写 language 参数）；两者选其一即可，切勿同时使用。"
       },
       "enable_llm_tool": {
         "description": "启用主动请求语音工具",
@@ -112,13 +112,39 @@
   "llm_optimizer_settings": {
     "description": "小模型决策与语音优化设置",
     "type": "object",
-    "hint": "由轻量小模型一次性完成：判断是否适合朗读、过滤口语化文本、标注语气词/停顿/情绪",
+    "hint": "由轻量小模型一次性完成：判断是否适合朗读、过滤口语化文本、多语言翻译、标注语气词/停顿/情绪",
     "items": {
+      "enable_optimizer": {
+        "description": "启用小模型语音决策与优化",
+        "type": "bool",
+        "hint": "默认开启。关闭后将跳过轻量 LLM 调用（不进行动态朗读判断、情绪分析及文本翻译），仅执行本地字数上限拦截与括号清洗后直接送交 TTS 合成。",
+        "default": true
+      },
       "tts_language": {
-        "description": "语音朗读语言",
+        "description": "全局语音朗读语言",
         "type": "string",
-        "hint": "留空则按原文语言朗读。填写后小模型会把台词翻译成该语言再朗读，文字消息仍是原文。可填 English、Japanese、Korean、French 等，也可填 英语、日语、粤语、en、ja 等。",
+        "hint": "留空则按原文语言朗读。填写任意目标语言或方言（如 英语、日语、粤语、四川话 等，需开启小模型优化）后，小模型会将台词翻译为该语言朗读并自动输出匹配的 language_boost，文字消息保持原文。",
         "default": ""
+      },
+      "profile_languages": {
+        "description": "各配置分组朗读语言",
+        "type": "list",
+        "hint": "按 AstrBot 配置分组覆盖朗读语言，格式：分组名|语言（如 VIP|Japanese；填 分组名|original 可在全局开启外语时让该分组强制保持原文）。优先级高于全局朗读语言。",
+        "collapsed": true,
+        "default": [],
+        "items": {
+          "type": "string"
+        }
+      },
+      "session_languages": {
+        "description": "单窗口朗读语言",
+        "type": "list",
+        "hint": "按单个聊天窗口（会话 UMO）覆盖朗读语言，格式：会话UMO|语言（推荐在聊天窗口使用 /beta_tts_lang here <语言> 快捷设置）。优先级高于分组与全局语言。",
+        "collapsed": true,
+        "default": [],
+        "items": {
+          "type": "string"
+        }
       },
       "max_tts_length": {
         "description": "最大允许朗读中文字数",

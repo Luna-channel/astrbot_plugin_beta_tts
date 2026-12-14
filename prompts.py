@@ -5,22 +5,25 @@ import json
 from .adapters import PlatformPromptSpec
 
 
-def build_preamble(spec: PlatformPromptSpec, target_language: str = "") -> list[str]:
+def build_fidelity_rule(target_language: str = "") -> str:
+    """核心底线第 1 条模块：在“忠实原话”与“多语言口语化翻译”之间按需切换。"""
+    if not target_language:
+        return "1. 忠实原话：除去掉不可朗读内容、转换数字谐音及按规则添加语音标记外，必须逐字保留原本的台词与语言。严禁翻译（英语保留英语、粤语保留粤语、日语保留日语、中英混杂保留原样），严禁改写措辞、删改句尾语气词（如“呀、呢、嘛、啦”）或扩写内容。"
+    return (
+        f"1. 忠实原意与口吻：语言要求为「{target_language}」。"
+        "除按第六步将台词自然翻译/转换为目标语言、去掉不可朗读内容及按规则添加语音标记外，"
+        "严禁增删信息、擅自扩写内容或改变原本的情绪与说话人口吻。"
+    )
+
+
+def build_preamble(spec: PlatformPromptSpec, *, target_language: str = "") -> list[str]:
     """前置提示词模块：角色定位与全局核心底线。"""
-    if target_language:
-        fidelity = (
-            f"1. 翻译朗读：本轮语音要用 {target_language} 朗读。去掉不可朗读内容后，把台词翻译成 {target_language}，"
-            "保留原意、语气、情绪和说话人的口吻，用该语言自然的口语说法；不要逐字硬译，不要增删信息、扩写内容或加入解释。"
-            "原文已经是该语言的部分保持不变。"
-        )
-    else:
-        fidelity = "1. 忠实原话：除去掉不可朗读内容、转换数字谐音及按规则添加语音标记外，必须逐字保留原本的台词与语言。严禁翻译（英语保留英语、粤语保留粤语、日语保留日语、中英混杂保留原样），严禁改写措辞、删改句尾语气词（如“呀、呢、嘛、啦”）或扩写内容。"
     return [
         "<语音预处理系统>",
         "【前置提示词】",
         f"你负责在语音合成前，按流水线将机器人的原始回复预处理为适合 {spec.display_name} 朗读的台词与控制参数。",
         "核心底线：",
-        fidelity,
+        build_fidelity_rule(target_language),
         "2. 保护音色与语速：严禁修改音高、音色修饰及音量参数；语速（speed）也尽量不要调整，一律以保持原声自然度为最高原则。",
         "3. 边界隔离：<近期对话参考>仅用于辅助判断语种要求、对话氛围和朗读意图，严禁把历史消息混入输出台词。",
         "",
@@ -38,9 +41,9 @@ def build_step_can_speak(guidelines: str) -> list[str]:
     ]
 
 
-def build_step_context_requirements(target_language: str = "") -> list[str]:
+def build_step_context_requirements() -> list[str]:
     """第二步模块：分析上下文，识别用户是否有额外语音要求。"""
-    lines = [
+    return [
         "",
         "第二步：分析上下文与用户额外要求",
         "- 仔细阅读 <近期对话参考> 中的历史消息和当前用户消息，判断用户是否对本轮语音提出了额外要求（例如：",
@@ -50,24 +53,25 @@ def build_step_context_requirements(target_language: str = "") -> list[str]:
         "  - 语速要求：如“说慢一点”“语速快一点”等）。",
         "- 若上下文中存在明确的用户要求，在后续第三步、第四步中优先遵循；若没有额外要求，则按默认规则处理。",
     ]
-    if target_language:
-        lines.append(f"- 本轮朗读语言已确定为 {target_language}，语言/方言要求以此为准。")
-    return lines
 
 
-def build_step_language(spec: PlatformPromptSpec, target_language: str = "") -> list[str]:
-    """第三步模块：分析对话语言与语种增强参数。"""
-    if target_language:
-        return [
-            "",
-            "第三步：分析语言（language_boost）",
-            f'- 本轮朗读语言已确定为 {target_language}，language_boost 固定输出 "{target_language}"。',
-        ]
+def build_step_language(
+    spec: PlatformPromptSpec,
+    *,
+    target_language: str = "",
+) -> list[str]:
+    """第三步模块：分析对话语言与语种增强参数（自动适配当前模型支持的语种范围）。"""
     lines = [
         "",
         "第三步：分析语言（language_boost）",
-        "- 结合第二步识别到的用户语言要求以及待朗读内容本身的语言构成，从以下选项中选择：",
     ]
+    if target_language:
+        lines.append(
+            f'- 语言要求：用户希望使用「{target_language}」（优先于上下文中的其他语言要求）。'
+            '请根据翻译后的目标语言，从以下选项中选择对应的标准英文语种名填入 language_boost；若属于地方方言、混合语种或当前模型不支持的语种，则填 "auto"：'
+        )
+    else:
+        lines.append("- 结合第二步识别到的用户语言要求以及待朗读内容本身的语言构成，从以下选项中选择：")
     for code, desc in spec.languages.items():
         lines.append(f'  - "{code}": {desc}')
     if spec.language_extra_note:
@@ -123,7 +127,6 @@ def build_step_text_cleaning(
     *,
     allow_interjections: bool,
     allow_pauses: bool,
-    target_language: str = "",
 ) -> list[str]:
     """第五步模块：分析消息内容、清理括号/动作描写并按开关转换语音标签。"""
     lines = [
@@ -155,19 +158,43 @@ def build_step_text_cleaning(
         "2. 清理符号与口癖转换：去掉颜文字、Emoji、装饰符号（★♪♥等）、Markdown 格式标记（**、##、反引号等）；将数字谐音转为口语（如 233->哈哈哈、666->厉害、555->呜呜呜），残留链接或代码简化为口语概称。"
     )
 
-    step = 3
-    if target_language:
-        lines.append(
-            f"3. 翻译：把清理后的台词翻译成 {target_language}，语气词标签保持半角英文原样，放在译文中对应的位置。"
-        )
-        step = 4
-
     if allow_pauses and spec.supports_pauses:
         lines.append(
-            f"{step}. 停顿控制：可在明显的转折、犹豫或换气处按需插入 `{spec.pause_example}` 格式停顿标记（{spec.pause_range_desc}），自然克制，切忌每句都加；必须放在两段可发音文字之间，严禁放在句首、句尾或连续使用多个停顿标记。"
+            f"3. 停顿控制：可在明显的转折、犹豫或换气处按需插入 `{spec.pause_example}` 格式停顿标记（{spec.pause_range_desc}），自然克制，切忌每句都加；必须放在两段可发音文字之间，严禁放在句首、句尾或连续使用多个停顿标记。"
         )
     else:
-        lines.append(f"{step}. 停顿控制：禁止在 text 中加入任何停顿标记（如 `<#...#>`）。")
+        lines.append("3. 停顿控制：禁止在 text 中加入任何停顿标记（如 `<#...#>`）。")
+
+    return lines
+
+
+def build_step_translation(
+    spec: PlatformPromptSpec,
+    *,
+    target_language: str,
+    allow_interjections: bool,
+    allow_pauses: bool,
+) -> list[str]:
+    """第六步模块（按需挂载）：将清洗后的台词自然转换为目标朗读语言。"""
+    if not target_language:
+        return []
+
+    use_interjections = allow_interjections and spec.supports_interjections
+    use_pauses = allow_pauses and spec.supports_pauses
+
+    lines = [
+        "",
+        f"第六步：将朗读台词翻译为「{target_language}」（text）",
+        f"1. 语言要求：用户希望使用「{target_language}」，请先将第五步清洗后的台词自然翻译/转换为地道的「{target_language}」口语表达（若为方言则贴合该方言的日常口语用词），保留原本的亲疏关系、情绪张力和说话人口吻，不要逐字生硬直译，也不要添加任何解释；原文已经是该语言的部分保持不变。",
+    ]
+
+    tag_rules: list[str] = []
+    if use_interjections and spec.interjections:
+        tag_rules.append("半角英文语气词标签（如 `(chuckle)`、`(sighs)`）必须保持英文原样，严禁翻译标签本身，放在译文对应的自然发声位置")
+    if use_pauses:
+        tag_rules.append(f"停顿标记（如 `{spec.pause_example}`）必须置于译文两段可发音文字之间，严禁放在句首或句尾")
+    if tag_rules:
+        lines.append(f"2. 保留控制标签：{'；'.join(tag_rules)}。")
 
     return lines
 
@@ -212,10 +239,10 @@ def build_optimizer_prompts(
 ) -> tuple[str, str]:
     """组装完整的 (system_prompt, user_prompt)。"""
     system_sections: list[str] = []
-    system_sections.extend(build_preamble(spec, target_language))
+    system_sections.extend(build_preamble(spec, target_language=target_language))
     system_sections.extend(build_step_can_speak(guidelines))
-    system_sections.extend(build_step_context_requirements(target_language))
-    system_sections.extend(build_step_language(spec, target_language))
+    system_sections.extend(build_step_context_requirements())
+    system_sections.extend(build_step_language(spec, target_language=target_language))
     system_sections.extend(
         build_step_emotion_and_params(
             spec,
@@ -228,14 +255,28 @@ def build_optimizer_prompts(
             spec,
             allow_interjections=allow_interjections,
             allow_pauses=allow_pauses,
-            target_language=target_language,
         )
     )
+    if target_language:
+        system_sections.extend(
+            build_step_translation(
+                spec,
+                target_language=target_language,
+                allow_interjections=allow_interjections,
+                allow_pauses=allow_pauses,
+            )
+        )
     system_sections.extend(build_output_rules(spec, custom_prompt=custom_prompt))
 
     scene_label = "群聊" if is_group else "私聊"
     sender_line = f"- 当前发言用户: {sender_name}\n" if sender_name else ""
+    lang_req_line = (
+        f"- 语言要求: 用户希望使用 {target_language}，请你先对文本进行翻译\n"
+        if target_language
+        else ""
+    )
     context_lines = [f"- {m['role']}: {m['content']}" for m in recent_context]
+    end_step = "第六步" if target_language else "第五步"
     user_prompt = (
         "<近期对话参考>\n"
         + f"- 会话场景: {scene_label}\n"
@@ -243,8 +284,9 @@ def build_optimizer_prompts(
         + ("\n".join(context_lines) + "\n" if context_lines else "- （无历史消息）\n")
         + f"- 当前用户消息: {user_msg or '（无）'}\n"
         + f"- ai_forced_voice: {str(force_tts).lower()}\n"
+        + lang_req_line
         + "</近期对话参考>\n\n"
         + f"<待处理回复>\n{text}\n</待处理回复>\n\n"
-        + "请按工作流程第一步至第五步依次分析处理，直接输出 JSON："
+        + f"请按工作流程第一步至{end_step}依次分析处理，直接输出 JSON："
     )
     return "\n".join(system_sections), user_prompt

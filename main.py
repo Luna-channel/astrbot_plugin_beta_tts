@@ -15,14 +15,20 @@ from astrbot.core import file_token_service
 from astrbot.core.message.components import Plain, Record
 
 from .adapters import (
+    PlatformPromptSpec,
     call_minimax_adapter,
+    clean_target_language,
     get_minimax_spec,
-    resolve_tts_language,
     sanitize_text_for_spec,
 )
 from .prompts import build_optimizer_prompts
 
 PLUGIN_VERSION = "1.1.0"
+_FORCE_ORIGINAL_MARKER = "__original__"
+_RESET_WORDS = frozenset({"reset", "clear", "inherit", "default", "重置", "清除", "默认", "继承"})
+_SCOPE_SESSION_WORDS = frozenset({"here", "session", "window", "当前", "窗口", "本窗口", "单窗口", "本群"})
+_SCOPE_PROFILE_WORDS = frozenset({"group", "profile", "分组", "所在组", "组"})
+_SCOPE_GLOBAL_WORDS = frozenset({"all", "global", "全部", "全局"})
 
 
 @register(
@@ -70,6 +76,19 @@ class BetaTTSPlugin(Star):
 
     def _is_prompt_log_enabled(self) -> bool:
         return bool(self.config.get("log_prompt_detail", False))
+
+    def _is_optimizer_enabled(self) -> bool:
+        return bool(self._cfg("llm_optimizer_settings", "enable_optimizer", True))
+
+    def _get_profile_id_and_name(self, umo: str) -> tuple[str, str]:
+        """解析会话 UMO 命中的 AstrBot 配置分组 (id, name)。"""
+        try:
+            info = self.context.astrbot_config_mgr.get_conf_info(umo)
+            conf_id = str(info.get("id", "default"))
+            conf_name = str(info.get("name", conf_id))
+            return conf_id, conf_name
+        except Exception:
+            return "default", "default"
 
     def _get_all_astrbot_profiles(self) -> list[tuple[str, str, float | None]]:
         """返回 AstrBot 当前所有配置分组 [(id, name, native_tts_prob), ...]。"""
@@ -161,12 +180,7 @@ class BetaTTSPlugin(Star):
             min(1.0, float(self._cfg("trigger_settings", "default_probability", 0.3))),
         )
         mapping = self._parse_profile_probabilities()
-        try:
-            info = self.context.astrbot_config_mgr.get_conf_info(umo)
-            conf_id = str(info.get("id", "default"))
-            conf_name = str(info.get("name", conf_id))
-        except Exception:
-            conf_id, conf_name = "default", "default"
+        conf_id, conf_name = self._get_profile_id_and_name(umo)
 
         if conf_name in mapping:
             return conf_name, mapping[conf_name]
@@ -174,24 +188,113 @@ class BetaTTSPlugin(Star):
             return conf_name, mapping[conf_id]
         return conf_name, default_prob
 
+    def _parse_scoped_languages(self, list_key: str) -> dict[str, str]:
+        """解析分组级或单窗口级语言映射列表（返回 目标语言文本 或 _FORCE_ORIGINAL_MARKER）。"""
+        raw_list = self._cfg("llm_optimizer_settings", list_key, []) or []
+        mapping: dict[str, str] = {}
+        for item in raw_list:
+            if not isinstance(item, str) or "|" not in item:
+                continue
+            target_key, raw_lang = item.split("|", 1)
+            target_key = target_key.strip()
+            raw_lang = raw_lang.strip()
+            if not target_key or not raw_lang:
+                continue
+            cleaned = clean_target_language(raw_lang)
+            mapping[target_key] = cleaned if cleaned else _FORCE_ORIGINAL_MARKER
+        return mapping
+
+    @staticmethod
+    def _update_scoped_list(
+        opt_cfg: dict[str, Any], list_key: str, target_key: str, value: str | None
+    ) -> None:
+        """更新或移除 '键|值' 格式列表中的指定条目（value=None 表示移除条目）。"""
+        raw_list = list(opt_cfg.get(list_key) or [])
+        new_list: list[str] = []
+        updated = False
+        for item in raw_list:
+            if isinstance(item, str) and "|" in item:
+                k, _ = item.split("|", 1)
+                if k.strip() == target_key:
+                    if value is not None and not updated:
+                        new_list.append(f"{target_key}|{value}")
+                        updated = True
+                    continue
+            new_list.append(item)
+        if value is not None and not updated:
+            new_list.append(f"{target_key}|{value}")
+        opt_cfg[list_key] = new_list
+
+    def _resolve_global_language(self) -> str:
+        """解析全局默认朗读语言（空字符串表示保持原文）。"""
+        raw_global = str(
+            self._cfg("llm_optimizer_settings", "tts_language", "") or ""
+        ).strip()
+        return clean_target_language(raw_global)
+
+    def _resolve_effective_language(
+        self, event: AstrMessageEvent, *, ignore_session: bool = False
+    ) -> tuple[str, str]:
+        """按优先级解析生效朗读语言：单轮工具 > 单窗口 > 所在分组 > 全局。"""
+        if not ignore_session:
+            if event.get_extra("_beta_tts_language_force_original", False):
+                return "", "单轮工具指定原文"
+            from_tool = str(event.get_extra("_beta_tts_language", "") or "").strip()
+            if from_tool:
+                return from_tool, "单轮工具指定"
+
+            umo = event.unified_msg_origin
+            session_map = self._parse_scoped_languages("session_languages")
+            if umo in session_map:
+                val = session_map[umo]
+                if val == _FORCE_ORIGINAL_MARKER:
+                    return "", "当前窗口强制原文"
+                return val, "当前窗口"
+        else:
+            umo = event.unified_msg_origin
+
+        conf_id, conf_name = self._get_profile_id_and_name(umo)
+        profile_map = self._parse_scoped_languages("profile_languages")
+        prof_val = profile_map.get(conf_name) or profile_map.get(conf_id)
+        if prof_val:
+            if prof_val == _FORCE_ORIGINAL_MARKER:
+                return "", f"分组 '{conf_name}' 强制原文"
+            return prof_val, f"分组 '{conf_name}'"
+
+        global_lang = self._resolve_global_language()
+        if global_lang:
+            return global_lang, "全局设置"
+        return "", "默认原文"
+
     # =========================================================================
     # LLM 主动请求接口：工具 + 提示词注入
     # =========================================================================
 
     @llm_tool(name="request_voice_reply")
-    async def request_voice_reply(self, event: AstrMessageEvent, language: str = "") -> str:
+    async def request_voice_reply(
+        self, event: AstrMessageEvent, language: str = ""
+    ) -> str:
         """当你希望本轮回复使用语音发送给用户时调用此工具。不要与 [voice] 标记同时使用。
 
         Args:
-            language(string): 可选。用户要求用某种语言说时填写，如 English、Japanese、粤语；语音会翻译成该语言朗读，文字回复照常用原来的语言写。没有要求就留空。
+            language(string): 可选。用户要求用特定语言/方言说语音时填写（如 English、Japanese、粤语，或填 original 强制按原文语言朗读）；语音会自动翻译成该语言朗读，文字回复照常用原来的语言写。没有要求就留空。
         """
         event.set_extra("_beta_tts_tool_requested", True)
-        target = resolve_tts_language(language)
-        if target:
-            event.set_extra("_beta_tts_language", target)
+        raw_lang = str(language or "").strip()
+        if raw_lang:
+            cleaned = clean_target_language(raw_lang)
+            if not cleaned:
+                event.set_extra("_beta_tts_language_force_original", True)
+                return "已标记本轮回复按原文语言发送语音，请直接正常回复用户，无需再添加 [voice] 标记。"
+            event.set_extra("_beta_tts_language", cleaned)
+            if not self._is_optimizer_enabled():
+                return (
+                    f"已标记本轮回复使用语音发送（当前未启用小模型自动翻译，若需使用「{cleaned}」请直接用对应语言回复）。"
+                    "无需再添加 [voice] 标记。"
+                )
             return (
-                f"已标记本轮回复使用语音发送，语音会翻译成 {target} 朗读。"
-                "请直接正常回复用户，不用自己翻译，也无需再添加 [voice] 标记。"
+                f"已标记本轮回复使用语音发送，语音会自动翻译为「{cleaned}」朗读。"
+                "请直接用正常聊天语言回复用户，不用自己翻译，也无需再添加 [voice] 标记。"
             )
         return "已标记本轮回复使用语音发送，请直接正常回复用户，无需再添加 [voice] 标记。"
 
@@ -289,42 +392,53 @@ class BetaTTSPlugin(Star):
                 )
             return
 
-        # 步骤 3：小模型一次性完成“是否适合朗读 + 口语化优化 + 语气/情绪/停顿标注”
+        # 步骤 3：小模型决策优化（若关闭 enable_optimizer 则直通本地规则清洗）
         speak_text = cleaned_text
         emotion = "auto"
         sound_effect = "none"
         prosody: dict[str, Any] = {}
 
-        target_language = self._get_target_language(event)
-        opt = await self._run_llm_optimizer(
-            event,
-            cleaned_text,
-            tts_provider,
-            force_tts=force_tts,
-            target_language=target_language,
-        )
-        if opt is None and target_language:
-            logger.warning(f"[BetaTTS] 小模型未返回结果，无法翻译成 {target_language}，朗读原文")
-        if opt is not None:
-            if opt.get("can_speak") in (False, "false", "False"):
+        model_name = self._resolve_minimax_model_name(tts_provider)
+        spec = get_minimax_spec(model_name=model_name)
+        target_language, lang_source = self._resolve_effective_language(event)
+
+        if self._is_optimizer_enabled():
+            opt = await self._run_llm_optimizer(
+                event,
+                cleaned_text,
+                tts_provider,
+                force_tts=force_tts,
+                target_language=target_language,
+                lang_source=lang_source,
+            )
+            if opt is None and target_language:
+                logger.warning(
+                    f"[BetaTTS] 小模型未返回结果，无法翻译成 {target_language}，回退朗读原文"
+                )
+            if opt is not None:
+                if opt.get("can_speak") in (False, "false", "False"):
+                    if self._is_debug():
+                        logger.info("[BetaTTS] 小模型判定本条内容不适合朗读，仅发送文字")
+                    return
+                speak_text = opt.get("text") or cleaned_text
+                emotion = opt.get("emotion") or "auto"
+                sound_effect = opt.get("sound_effects") or "none"
+                prosody = dict(opt)
+            elif "```" in cleaned_text:
                 if self._is_debug():
-                    logger.info("[BetaTTS] 小模型判定本条内容不适合朗读，仅发送文字")
+                    logger.info("[BetaTTS] 小模型未返回结果且正文含代码块，跳过朗读")
                 return
-            speak_text = opt.get("text") or cleaned_text
-            emotion = opt.get("emotion") or "auto"
-            sound_effect = opt.get("sound_effects") or "none"
-            prosody = dict(opt)
-            if target_language:
-                # 朗读语言已确定时不采用小模型自选的 language_boost
-                prosody["language_boost"] = target_language
-        elif "```" in cleaned_text:
+        else:
+            if "```" in cleaned_text:
+                if self._is_debug():
+                    logger.info("[BetaTTS] 已关闭小模型优化且正文含代码块，跳过朗读")
+                return
             if self._is_debug():
-                logger.info("[BetaTTS] 小模型未返回结果且正文含代码块，跳过朗读")
-            return
+                logger.info("[BetaTTS] 已关闭小模型优化，直通本地清洗合成")
 
         speak_text = self._sanitize_by_switches(
             speak_text,
-            model_name=self._resolve_minimax_model_name(tts_provider),
+            model_name=model_name,
         )
         if not speak_text.strip():
             return
@@ -337,6 +451,7 @@ class BetaTTSPlugin(Star):
                 emotion=emotion,
                 sound_effect=sound_effect,
                 prosody=prosody,
+                spec=spec,
             )
         except Exception as e:
             logger.error(f"[BetaTTS] 语音合成失败，回退为文本发送: {e}", exc_info=True)
@@ -430,15 +545,6 @@ class BetaTTSPlugin(Star):
                 logger.warning(f"[BetaTTS] 读取最近上下文失败: {e}")
             return []
 
-    def _get_target_language(self, event: AstrMessageEvent) -> str:
-        """本轮朗读语言：工具参数优先，其次插件配置；空字符串表示保持原文语言。"""
-        from_tool = str(event.get_extra("_beta_tts_language", "") or "").strip()
-        if from_tool:
-            return from_tool
-        return resolve_tts_language(
-            str(self._cfg("llm_optimizer_settings", "tts_language", "") or "")
-        )
-
     def _resolve_minimax_model_name(self, tts_provider: Any) -> str:
         hint = str(self._cfg("model_settings", "minimax_model_hint", "auto") or "auto").strip()
         if hint and hint != "auto":
@@ -459,6 +565,7 @@ class BetaTTSPlugin(Star):
         *,
         force_tts: bool = False,
         target_language: str = "",
+        lang_source: str = "",
     ) -> dict[str, Any] | None:
         umo = event.unified_msg_origin
         llm_id = str(self._cfg("model_settings", "llm_provider_id", "") or "").strip()
@@ -505,10 +612,15 @@ class BetaTTSPlugin(Star):
         is_group = bool(event.get_group_id()) if hasattr(event, "get_group_id") else (":GroupMessage:" in umo)
         sender_name = str(event.get_sender_name() or "").strip() if hasattr(event, "get_sender_name") else ""
         if self._is_debug():
+            lang_desc = (
+                f"{target_language} [{lang_source}]"
+                if target_language
+                else f"原文 [{lang_source or '默认'}]"
+            )
             logger.info(
                 f"[BetaTTS] 上下文注入: 场景={'群聊' if is_group else '私聊'}, "
                 f"历史条数={len(recent_context)}, 当前用户={sender_name or '-'}, 当前消息={user_msg!r}, "
-                f"朗读语言={target_language or '原文'}"
+                f"朗读语言={lang_desc}"
             )
         system_prompt, user_prompt = build_optimizer_prompts(
             spec,
@@ -594,6 +706,7 @@ class BetaTTSPlugin(Star):
         emotion: str,
         sound_effect: str,
         prosody: dict[str, Any] | None = None,
+        spec: PlatformPromptSpec | None = None,
     ) -> str:
         meta_type = ""
         if hasattr(tts_provider, "meta"):
@@ -607,6 +720,7 @@ class BetaTTSPlugin(Star):
                 emotion=emotion,
                 sound_effect=sound_effect,
                 prosody=prosody or {},
+                spec=spec,
             )
 
         # 兜底：若选了其他 TTS Provider，走标准 get_audio
@@ -620,6 +734,7 @@ class BetaTTSPlugin(Star):
         emotion: str,
         sound_effect: str,
         prosody: dict[str, Any],
+        spec: PlatformPromptSpec | None = None,
     ) -> str:
         return await call_minimax_adapter(
             http_client=self._http_client,
@@ -631,6 +746,7 @@ class BetaTTSPlugin(Star):
             allow_prosody_control=bool(
                 self._cfg("llm_optimizer_settings", "allow_prosody_control", True)
             ),
+            spec=spec,
             debug_mode=self._is_debug(),
         )
 
@@ -724,35 +840,205 @@ class BetaTTSPlugin(Star):
 
         yield event.plain_result(f"✅ 已将分组 '{target_name}' 的语音概率更新为 {new_prob:.2f}")
 
+    @staticmethod
+    def _format_lang_display(lang: str) -> str:
+        return lang if lang else "原文（不翻译）"
+
+    @staticmethod
+    def _format_scoped_val(val: str | None) -> str:
+        if not val:
+            return "未单独设置（继承上级）"
+        if val == _FORCE_ORIGINAL_MARKER:
+            return "强制原文（不翻译）"
+        return val
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("beta_tts_lang")
     async def cmd_set_language(self, event: AstrMessageEvent):
-        """查看或设置语音朗读语言。/beta_tts_lang 英语 切换，/beta_tts_lang off 恢复朗读原文。"""
-        parts = event.message_str.strip().split(maxsplit=1)
-        arg = parts[1].strip() if len(parts) > 1 else ""
-
+        """查看或按「当前窗口 / 所在组 / 全部」设置语音朗读语言。"""
         opt_cfg = self.config.get("llm_optimizer_settings")
         if not isinstance(opt_cfg, dict):
             yield event.plain_result("❌ 配置格式异常")
             return
 
-        if not arg:
-            current = resolve_tts_language(str(opt_cfg.get("tts_language", "") or ""))
-            yield event.plain_result(
-                f"🌐 当前朗读语言：{current or '原文（不翻译）'}\n"
-                "用法：/beta_tts_lang <语言>，如 English、日语、粤语、ko\n"
-                "/beta_tts_lang off 恢复朗读原文"
+        umo = event.unified_msg_origin
+        conf_id, conf_name = self._get_profile_id_and_name(umo)
+        raw_tail = event.message_str.strip().split(maxsplit=1)
+        arg_str = raw_tail[1].strip() if len(raw_tail) > 1 else ""
+
+        if not arg_str:
+            eff_lang, eff_src = self._resolve_effective_language(event)
+            global_lang = self._resolve_global_language()
+            profile_map = self._parse_scoped_languages("profile_languages")
+            session_map = self._parse_scoped_languages("session_languages")
+            curr_prof_val = profile_map.get(conf_name) or profile_map.get(conf_id)
+            curr_sess_val = session_map.get(umo)
+            opt_state = (
+                "已开启"
+                if self._is_optimizer_enabled()
+                else "已关闭（不自动翻译文本）"
             )
+            lines = [
+                f"🌐 当前窗口生效语言：{self._format_lang_display(eff_lang)}（来源：{eff_src}）",
+                f"🧠 小模型语音优化：{opt_state}",
+                "",
+                "📌 三级配置状态：",
+                f"• 全部（all）：{self._format_lang_display(global_lang)}",
+                f"• 所在组（group: {conf_name}）：{self._format_scoped_val(curr_prof_val)}",
+                f"• 当前窗口（here）：{self._format_scoped_val(curr_sess_val)}",
+            ]
+            other_profs = [
+                f"{k}={self._format_scoped_val(v)}"
+                for k, v in profile_map.items()
+                if k not in (conf_name, conf_id)
+            ]
+            if other_profs:
+                lines.append(f"• 其他已设分组：{', '.join(other_profs)}")
+            lines.extend([
+                "",
+                "用法示例：",
+                "• /beta_tts_lang here 日语   （仅当前窗口生效）",
+                "• /beta_tts_lang group 粤语  （当前所在分组生效）",
+                "• /beta_tts_lang group 分组名 英语 （指定分组生效）",
+                "• /beta_tts_lang all 英语    （全部会话生效，可简写 /beta_tts_lang 英语）",
+                "• 将语言替换为 off 强制朗读原文，替换为 reset 清除单窗口/分组覆盖",
+            ])
+            yield event.plain_result("\n".join(lines))
             return
 
-        target = resolve_tts_language(arg)
-        opt_cfg["tts_language"] = target
+        tokens = arg_str.split()
+        head_low = tokens[0].lower()
+
+        scope = "all"
+        target_profile = conf_name
+        lang_input = arg_str
+
+        if head_low in _SCOPE_SESSION_WORDS:
+            if len(tokens) < 2:
+                yield event.plain_result("用法：/beta_tts_lang here <语言|off|reset>")
+                return
+            scope = "here"
+            lang_input = arg_str.split(maxsplit=1)[1].strip()
+        elif head_low in _SCOPE_GLOBAL_WORDS:
+            if len(tokens) < 2:
+                yield event.plain_result("用法：/beta_tts_lang all <语言|off>")
+                return
+            scope = "all"
+            lang_input = arg_str.split(maxsplit=1)[1].strip()
+        elif head_low in _SCOPE_PROFILE_WORDS:
+            if len(tokens) < 2:
+                yield event.plain_result(
+                    "用法：/beta_tts_lang group <语言|off|reset> 或 /beta_tts_lang group <分组名> <语言|off|reset>"
+                )
+                return
+            scope = "group"
+            rest = arg_str.split(maxsplit=1)[1].strip()
+            if len(tokens) >= 3 and "," not in tokens[1]:
+                target_profile = tokens[1].strip()
+                lang_input = rest.split(maxsplit=1)[1].strip()
+            else:
+                lang_input = rest
+
+        low_lang = lang_input.lower()
+        is_reset = low_lang in _RESET_WORDS
+        resolved = "" if is_reset else clean_target_language(lang_input)
+
+        extra_notes: list[str] = []
+        if resolved and not self._is_optimizer_enabled():
+            extra_notes.append(
+                "ℹ️ 当前已关闭「小模型语音决策与优化」，不会自动翻译文本；如需自动翻译可发送 /beta_tts_opt on 开启。"
+            )
+
+        if scope == "all":
+            opt_cfg["tts_language"] = resolved
+            msg = (
+                f"✅ 已将【全部会话】默认朗读语言设为「{resolved}」，文字消息保持原文。"
+                if resolved
+                else "✅ 已将【全部会话】默认恢复为朗读原文，不再翻译。"
+            )
+        elif scope == "group":
+            if is_reset:
+                self._update_scoped_list(opt_cfg, "profile_languages", target_profile, None)
+                msg = f"✅ 已清除分组 '{target_profile}' 的单独语言设置，恢复继承全局配置。"
+            elif resolved == "":
+                if self._resolve_global_language():
+                    self._update_scoped_list(
+                        opt_cfg, "profile_languages", target_profile, "original"
+                    )
+                    msg = f"✅ 已将分组 '{target_profile}' 设为强制朗读原文（不受全局语言设置影响）。"
+                else:
+                    self._update_scoped_list(
+                        opt_cfg, "profile_languages", target_profile, None
+                    )
+                    msg = f"✅ 分组 '{target_profile}' 已恢复朗读原文。"
+            else:
+                self._update_scoped_list(
+                    opt_cfg, "profile_languages", target_profile, resolved
+                )
+                msg = f"✅ 已将分组 '{target_profile}' 的语音朗读语言设为「{resolved}」。"
+        else:
+            if is_reset:
+                self._update_scoped_list(opt_cfg, "session_languages", umo, None)
+                parent_lang, parent_src = self._resolve_effective_language(
+                    event, ignore_session=True
+                )
+                msg = (
+                    f"✅ 已清除【当前窗口】的单独语言设置，恢复跟随上级（当前生效：{self._format_lang_display(parent_lang)}，来源：{parent_src}）。"
+                )
+            elif resolved == "":
+                parent_lang, _ = self._resolve_effective_language(
+                    event, ignore_session=True
+                )
+                if parent_lang:
+                    self._update_scoped_list(
+                        opt_cfg, "session_languages", umo, "original"
+                    )
+                    msg = "✅ 已将【当前窗口】设为强制朗读原文（不受分组或全局语言影响；发 /beta_tts_lang here reset 可恢复跟随）。"
+                else:
+                    self._update_scoped_list(opt_cfg, "session_languages", umo, None)
+                    msg = "✅ 【当前窗口】已恢复朗读原文。"
+            else:
+                self._update_scoped_list(opt_cfg, "session_languages", umo, resolved)
+                msg = f"✅ 已将【当前窗口】的语音朗读语言设为「{resolved}」，文字消息保持原文。"
+
         if isinstance(self.config, AstrBotConfig):
             self.config.save_config()
-        if target:
-            yield event.plain_result(f"✅ 语音改为用 {target} 朗读，文字消息保持原文")
+
+        if extra_notes:
+            msg = msg + "\n" + "\n".join(extra_notes)
+        yield event.plain_result(msg)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("beta_tts_opt")
+    async def cmd_toggle_optimizer(self, event: AstrMessageEvent):
+        """快捷查看或开关「小模型语音决策与优化」（enable_optimizer）。"""
+        opt_cfg = self.config.get("llm_optimizer_settings")
+        if not isinstance(opt_cfg, dict):
+            yield event.plain_result("❌ 配置格式异常")
+            return
+
+        parts = event.message_str.strip().split()
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        if arg in ("on", "true", "1", "开", "开启"):
+            new_val = True
+        elif arg in ("off", "false", "0", "关", "关闭"):
+            new_val = False
+        elif not arg:
+            new_val = not self._is_optimizer_enabled()
         else:
-            yield event.plain_result("✅ 已恢复朗读原文，不再翻译")
+            yield event.plain_result("用法：/beta_tts_opt [on|off]")
+            return
+
+        opt_cfg["enable_optimizer"] = new_val
+        if isinstance(self.config, AstrBotConfig):
+            self.config.save_config()
+        state = "开启" if new_val else "关闭"
+        desc = (
+            "语音合成前将由轻量小模型执行可朗读判断、口语清洗、情绪标注与多语言翻译。"
+            if new_val
+            else "已跳过轻量小模型调用，仅执行本地字数上限拦截与括号清洗后直接合成语音。"
+        )
+        yield event.plain_result(f"✅ 已{state}小模型语音决策与优化（enable_optimizer={new_val}）。\n{desc}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("beta_tts_debug")
