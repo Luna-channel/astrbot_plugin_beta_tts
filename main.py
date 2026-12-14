@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from astrbot.api import AstrBotConfig, llm_tool, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageChain, ResultContentType, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, register
 from astrbot.core import file_token_service
@@ -336,7 +336,13 @@ class BetaTTSPlugin(Star):
             return
 
         result = event.get_result()
-        if not result or not result.chain or not result.is_llm_result():
+        is_stream = (
+            result is not None
+            and result.result_content_type == ResultContentType.STREAMING_FINISH
+        )
+        if not result or not result.chain or not (result.is_llm_result() or is_stream):
+            return
+        if is_stream and event.get_extra("action_type") == "live":
             return
 
         plain_comps = [c for c in result.chain if isinstance(c, Plain)]
@@ -461,6 +467,15 @@ class BetaTTSPlugin(Star):
             return
 
         record_comp = await self._build_record_component(audio_path, speak_text)
+
+        if is_stream:
+            # 流式输出文字已发送完毕，respond 阶段会直接跳过 STREAMING_FINISH，这里主动补发整条语音
+            try:
+                await event.send(MessageChain(chain=[record_comp]))
+            except Exception as e:
+                logger.error(f"[BetaTTS] 流式结束补发语音失败: {e}", exc_info=True)
+            return
+
         dual_output = bool(self._cfg("trigger_settings", "dual_output", False))
 
         new_chain = []
@@ -482,20 +497,25 @@ class BetaTTSPlugin(Star):
     # =========================================================================
 
     @staticmethod
+    def _remove_tag(text: str, tag: str) -> str:
+        """去掉标记及其两侧水平空格，保留换行（避免影响按空行分段回复）。"""
+        text = re.sub(rf"[ \t]*{re.escape(tag)}[ \t]*", " ", text)
+        text = re.sub(r"[ \t]+(?=\n)|(?<=\n)[ \t]+", "", text)
+        return text.strip()
+
+    @staticmethod
     def _strip_voice_tag(text: str, tag: str) -> tuple[str, bool]:
         if not tag or tag not in text:
             return text.strip(), False
-        stripped = re.sub(rf"\s*{re.escape(tag)}\s*", " ", text).strip()
-        return stripped, True
+        return BetaTTSPlugin._remove_tag(text, tag), True
 
     @staticmethod
     def _update_plain_text_in_chain(chain: list, tag: str) -> None:
         if not tag:
             return
-        pattern = re.compile(rf"\s*{re.escape(tag)}\s*")
         for comp in chain:
             if isinstance(comp, Plain) and tag in comp.text:
-                comp.text = pattern.sub(" ", comp.text).strip()
+                comp.text = BetaTTSPlugin._remove_tag(comp.text, tag)
 
     @staticmethod
     def _extract_msg_text(content: Any) -> str:
