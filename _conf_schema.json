@@ -164,6 +164,12 @@
         "hint": "告诉小模型哪些内容适合朗读、哪些应该拦截只发文字。",
         "default": "日常对话、问候、故事、解释和情绪表达都适合朗读；仅纯代码块、长链接、复杂表格或报错堆栈不适合朗读。如果用户在最新消息中明确要求朗读/用语音，或 ai_forced_voice 为 true，应尽量判定 can_speak=true 并做口语化精简。"
       },
+      "allow_emotion": {
+        "description": "允许自动选用情绪基调",
+        "type": "bool",
+        "hint": "允许小模型根据语境设置 emotion（如 happy、sad、angry、calm 等）；关闭后不注入情绪列表，固定保持 auto。",
+        "default": true
+      },
       "allow_interjections": {
         "description": "允许加入语气词",
         "type": "bool",

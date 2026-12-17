@@ -23,7 +23,7 @@ from .adapters import (
 )
 from .prompts import build_optimizer_prompts
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 _FORCE_ORIGINAL_MARKER = "__original__"
 _RESET_WORDS = frozenset({"reset", "clear", "inherit", "default", "重置", "清除", "默认", "继承"})
 _SCOPE_SESSION_WORDS = frozenset({"here", "session", "window", "当前", "窗口", "本窗口", "单窗口", "本群"})
@@ -601,6 +601,9 @@ class BetaTTSPlugin(Star):
             logger.warning("[BetaTTS] 未配置语音优化小模型，跳过优化直接朗读原文")
             return None
 
+        allow_emotion = bool(
+            self._cfg("llm_optimizer_settings", "allow_emotion", True)
+        )
         allow_interjections = bool(
             self._cfg("llm_optimizer_settings", "allow_interjections", True)
         )
@@ -651,6 +654,7 @@ class BetaTTSPlugin(Star):
             force_tts=force_tts,
             is_group=is_group,
             sender_name=sender_name,
+            allow_emotion=allow_emotion,
             allow_interjections=allow_interjections,
             allow_pauses=allow_pauses,
             allow_sfx=allow_sfx,
@@ -660,7 +664,10 @@ class BetaTTSPlugin(Star):
         )
 
         if self._is_prompt_log_enabled():
-            logger.info(f"[BetaTTS] 小模型完整上下文与输入:\n{user_prompt}")
+            logger.info(
+                f"[BetaTTS] 小模型完整系统提示词:\n{system_prompt}\n\n"
+                f"[BetaTTS] 小模型完整上下文与输入:\n{user_prompt}"
+            )
 
         try:
             resp = await self.context.llm_generate(
@@ -763,6 +770,12 @@ class BetaTTSPlugin(Star):
             emotion=emotion,
             sound_effect=sound_effect,
             prosody=prosody,
+            allow_emotion=bool(
+                self._cfg("llm_optimizer_settings", "allow_emotion", True)
+            ),
+            allow_sound_effects=bool(
+                self._cfg("llm_optimizer_settings", "allow_sound_effects", False)
+            ),
             allow_prosody_control=bool(
                 self._cfg("llm_optimizer_settings", "allow_prosody_control", True)
             ),

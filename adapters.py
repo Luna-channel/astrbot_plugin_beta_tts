@@ -463,6 +463,8 @@ async def call_minimax_adapter(
     emotion: str,
     sound_effect: str,
     prosody: dict[str, Any],
+    allow_emotion: bool = True,
+    allow_sound_effects: bool = True,
     allow_prosody_control: bool,
     spec: PlatformPromptSpec | None = None,
     debug_mode: bool = False,
@@ -493,14 +495,15 @@ async def call_minimax_adapter(
         "input": text,
         "response_format": "wav",
     }
-    if emotion and emotion in MINIMAX_EMOTIONS and emotion != "auto":
+    if allow_emotion and emotion and emotion in MINIMAX_EMOTIONS and emotion != "auto":
         if emotion in spec.emotions:
             payload["emotion"] = emotion
         elif emotion == "whisper":
             # 非 2.6 模型不支持 whisper，安全降级为 calm
             payload["emotion"] = "calm"
     if (
-        sound_effect
+        allow_sound_effects
+        and sound_effect
         and sound_effect in MINIMAX_SOUND_EFFECTS
         and sound_effect != "none"
     ):
